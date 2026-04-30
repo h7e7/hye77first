@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HAND SYNTH</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #000; overflow: hidden; font-family: 'Courier New', Courier, monospace; }
+
+#video {
+  position: fixed; inset: 0;
+  width: 100%; height: 100%;
+  object-fit: cover;
+  transform: scaleX(-1);
+  opacity: 0.72;
+  filter: brightness(0.80) contrast(1.05) saturate(0.7);
+}
+#canvas {
+  position: fixed; inset: 0;
+  width: 100%; height: 100%;
+  pointer-events: none;
+  mix-blend-mode: screen;
+}
+#hud {
+  position: fixed; top: 22px; left: 26px;
+  font-size: 9px; letter-spacing: 2.5px; line-height: 2.4;
+  z-index: 5; pointer-events: none; text-transform: uppercase;
+}
+#hudTitle { color: rgba(255,255,255,0.22); }
+#hudLeft  { color: rgba(255,210,140,0.55); }
+#hudRight { color: rgba(140,200,255,0.55); }
+
+/* gesture legend bottom-right */
+#legend {
+  position: fixed; bottom: 20px; right: 24px;
+  font-size: 8.5px; letter-spacing: 1.5px; line-height: 2.5;
+  z-index: 5; pointer-events: none; text-align: right;
+}
+.lg { opacity: 0.25; }
+.lg span { margin-left: 6px; }
+
+#hint {
+  position: fixed; bottom: 22px;
+  left: 50%; transform: translateX(-50%);
+  color: rgba(255,255,255,0.10);
+  font-size: 9px; letter-spacing: 3px;
+  white-space: nowrap; z-index: 5; pointer-events: none;
+}
+#startScreen {
+  position: fixed; inset: 0; background: #000;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  z-index: 100; transition: opacity 0.9s ease;
+}
+#startScreen h1 {
+  font-size: 34px; font-weight: 100;
+  letter-spacing: 18px; color: #fff; margin-bottom: 28px;
+}
+#startScreen .sub {
+  font-size: 10px; letter-spacing: 2.5px;
+  color: rgba(255,255,255,0.30); line-height: 2.8;
+  text-align: center; margin-bottom: 56px;
+}
+.warm { color: rgba(255,210,140,0.7); }
+.cool { color: rgba(140,200,255,0.7); }
+#startBtn {
+  font-family: 'Courier New', monospace; font-size: 10px;
+  letter-spacing: 9px; color: rgba(255,255,255,0.55);
+  background: transparent; border: 1px solid rgba(255,255,255,0.22);
+  padding: 15px 54px; cursor: pointer; transition: all 0.35s;
+}
+#startBtn:hover { color: #fff; border-color: rgba(255,255,255,0.65); }
+</style>
+</head>
+<body>
+
+<video id="video" autoplay muted playsinline></video>
+<canvas id="canvas"></canvas>
+
+<div id="hud">
+  <div id="hudTitle">HAND SYNTH</div>
+  <div id="hudLeft">L : —</div>
+  <div id="hudRight">R : —</div>
+</div>
+
+<div id="legend">
+  <div class="lg"><span style="color:rgba(255,210,140,0.5)">L</span> &nbsp;<span style="color:rgba(140,200,255,0.5)">R</span></div>
+  <div class="lg">엄지+검지 <span>타격음</span></div>
+  <div class="lg">엄지+중지 <span>종소리</span></div>
+  <div class="lg">엄지+약지 <span>벨 울림</span></div>
+  <div class="lg">엄지+새끼 <span>에어 노이즈</span></div>
+</div>
+
+<div id="hint">손 움직임 → 앰비언트 &nbsp;✦&nbsp; 손가락 핀치 → 트리거</div>
+
+<div id="startScreen">
+  <h1>HAND SYNTH</h1>
+  <div class="sub">
+    <span class="warm">왼손</span> = 저음 베이스 &nbsp;|&nbsp; <span class="cool">오른손</span> = 고음 크리스탈<br>
+    손 높이 → 음색 &nbsp;|&nbsp; 손 움직임 → 앰비언트<br>
+    엄지 + 검지 / 중지 / 약지 / 새끼 → 각각 다른 트리거
+  </div>
+  <button id="startBtn" onclick="startApp()">START</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+<script>
+'use strict';
+
+// ── DOM ─────────────────────────────────────────
+const video    = document.getElementById('video');
+const canvas   = document.getElementById('canvas');
+const ctx      = canvas.getContext('2d');
+const hudLeft  = document.getElementById('hudLeft');
+const hudRight = document.getElementById('hudRight');
+
+// ── STATE ───────────────────────────────────────
+let W = 0, H = 0;
+let handsData   = [];
+let particles   = [];
+let audioEng    = null;
+let frameCount  = 0;
+
+// Per-finger pinch state: key = `${side}-${fi}` (fi: 0=index,1=middle,2=ring,3=pinky)
+const pinchState = {};
+// Previous wrist positions for velocity: key = side (0/1)
+const prevWrist  = {};
+
+// ── PALETTE ─────────────────────────────────────
+const C = [
+  { r: 255, g: 210, b: 130 },  // LEFT  warm
+  { r: 130, g: 200, b: 255 },  // RIGHT cool
+];
+
+// ── HAND ANATOMY ────────────────────────────────
+const CONN = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [0,9],[9,10],[10,11],[11,12],
+  [0,13],[13,14],[14,15],[15,16],
+  [0,17],[17,18],[18,19],[19,20],
+  [5,9],[9,13],[13,17]
+];
+const TIPS     = [4, 8, 12, 16, 20];
+const FTIPS    = [8, 12, 16, 20];   // index/middle/ring/pinky tips
+const PALM_IDX = [0, 5, 9, 13, 17];
+const PINCH_R  = 0.055;             // normalised pinch threshold
+
+// Particle style per finger (index 0-3)
+const PSTYLE = [
+  { count: 85,  sMin: 3,   sMax: 14, szMin: 0.3, szMax: 1.5, dMin: 0.028, dMax: 0.045 }, // index  – sparks
+  { count: 55,  sMin: 0.6, sMax: 9,  szMin: 0.8, szMax: 2.5, dMin: 0.011, dMax: 0.022 }, // middle – burst
+  { count: 28,  sMin: 0.2, sMax: 4,  szMin: 2.5, szMax: 6,   dMin: 0.005, dMax: 0.010 }, // ring   – orbs
+  { count: 130, sMin: 1,   sMax: 8,  szMin: 0.2, szMax: 0.9, dMin: 0.020, dMax: 0.040 }, // pinky  – sparkle
+];
+
+// ── RESIZE ──────────────────────────────────────
+function onResize() { W = canvas.width = innerWidth; H = canvas.height = innerHeight; }
+window.addEventListener('resize', onResize); onResize();
+
+// ── COORDS ──────────────────────────────────────
+function sc(lm) { return { x: (1 - lm.x) * W, y: lm.y * H, z: lm.z }; }
+
+// ── CAGE ────────────────────────────────────────
+function buildCage(pts, scale) {
+  let cx=0, cy=0, cz=0;
+  PALM_IDX.forEach(i => { cx+=pts[i].x; cy+=pts[i].y; cz+=pts[i].z; });
+  cx /= PALM_IDX.length; cy /= PALM_IDX.length; cz /= PALM_IDX.length;
+  return pts.map(p => ({
+    x: cx+(p.x-cx)*scale, y: cy+(p.y-cy)*scale, z: cz+(p.z-cz)*scale
+  }));
+}
+
+// ── DRAW HELPERS ────────────────────────────────
+function ln(ax, ay, bx, by, al, w, c) {
+  ctx.beginPath(); ctx.moveTo(ax,ay); ctx.lineTo(bx,by);
+  ctx.strokeStyle = `rgba(${c.r},${c.g},${c.b},${al})`;
+  ctx.lineWidth = w; ctx.stroke();
+}
+function dot(x, y, r, al, c, glow) {
+  if (glow) { ctx.shadowBlur = r*5; ctx.shadowColor = `rgba(${c.r},${c.g},${c.b},${al*0.8})`; }
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI*2);
+  ctx.fillStyle = `rgba(${c.r},${c.g},${c.b},${al})`; ctx.fill();
+  if (glow) ctx.shadowBlur = 0;
+}
+
+// ── DRAW HAND ───────────────────────────────────
+function drawHand(lm, side) {
+  const c   = C[side];
+  const pts = lm.map(sc);
+  const cg1 = buildCage(pts, 2.1);
+  const cg2 = buildCage(pts, 3.7);
+
+  let cx=0, cy=0;
+  PALM_IDX.forEach(i => { cx+=pts[i].x; cy+=pts[i].y; });
+  cx /= PALM_IDX.length; cy /= PALM_IDX.length;
+  const hSize = Math.hypot(pts[12].x-pts[0].x, pts[12].y-pts[0].y);
+  const handAngle = Math.atan2(pts[9].y-pts[0].y, pts[9].x-pts[0].x);
+
+  ctx.lineCap = 'round';
+
+  // ①  Skeleton
+  CONN.forEach(([a, b]) => {
+    const d = Math.max(0.08, Math.min(0.85, 0.72 - Math.abs(pts[a].z+pts[b].z)*0.6));
+    ln(pts[a].x, pts[a].y, pts[b].x, pts[b].y, d, 1.3, c);
+  });
+
+  // ②  Fingertip cross-web
+  for (let i=0; i<TIPS.length; i++)
+    for (let j=i+1; j<TIPS.length; j++)
+      ln(pts[TIPS[i]].x, pts[TIPS[i]].y, pts[TIPS[j]].x, pts[TIPS[j]].y, 0.22, 0.55, c);
+
+  // ③  Cage 1 & 2
+  CONN.forEach(([a, b]) => {
+    ln(cg1[a].x, cg1[a].y, cg1[b].x, cg1[b].y, 0.10, 0.45, c);
+    ln(cg2[a].x, cg2[a].y, cg2[b].x, cg2[b].y, 0.048, 0.35, c);
+  });
+
+  // ④  Radial spines
+  TIPS.forEach(i => {
+    ln(pts[i].x, pts[i].y, cg1[i].x, cg1[i].y, 0.18, 0.45, c);
+    ln(cg1[i].x, cg1[i].y, cg2[i].x, cg2[i].y, 0.08, 0.35, c);
+  });
+
+  // ⑤  Cross-cage webs
+  for (let i=0; i<TIPS.length; i++)
+    for (let j=i+1; j<TIPS.length; j++) {
+      const ti=TIPS[i], tj=TIPS[j];
+      ln(cg1[ti].x, cg1[ti].y, cg1[tj].x, cg1[tj].y, 0.09, 0.40, c);
+      ln(cg2[ti].x, cg2[ti].y, cg2[tj].x, cg2[tj].y, 0.04, 0.30, c);
+      ln(cg1[ti].x, cg1[ti].y, cg2[tj].x, cg2[tj].y, 0.032, 0.28, c);
+      ln(cg2[ti].x, cg2[ti].y, cg1[tj].x, cg1[tj].y, 0.032, 0.28, c);
+    }
+
+  // ⑥  Orbital rings
+  [2.0, 2.9, 4.1].forEach((rf, ri) => {
+    const rx  = hSize * rf, ry = rx * 0.52;
+    const al  = [0.11, 0.07, 0.038][ri];
+    const rot = handAngle + 0.3 + ri*0.25 + frameCount*0.0008*(ri%2===0?1:-1);
+    ctx.save(); ctx.translate(cx, cy); ctx.rotate(rot);
+    ctx.beginPath(); ctx.ellipse(0,0,rx,ry,0,0,Math.PI*2);
+    ctx.strokeStyle = `rgba(${c.r},${c.g},${c.b},${al})`;
+    ctx.lineWidth = 0.5; ctx.stroke();
+    for (let k=0; k<18; k++) {
+      const a = (k/18)*Math.PI*2;
+      ln(0,0, Math.cos(a)*rx, Math.sin(a)*ry, al*0.45, 0.28, c);
+    }
+    ctx.restore();
+  });
+
+  // ⑦  Pinch proximity glow (thumb ↔ each finger)
+  FTIPS.forEach((tipIdx, fi) => {
+    const dist = Math.hypot(lm[4].x-lm[tipIdx].x, lm[4].y-lm[tipIdx].y);
+    const prox = Math.max(0, 1 - dist/0.10);
+    if (prox > 0.05) {
+      ctx.shadowBlur = prox * 18;
+      ctx.shadowColor = `rgba(${c.r},${c.g},${c.b},${prox})`;
+      ln(pts[4].x, pts[4].y, pts[tipIdx].x, pts[tipIdx].y,
+         prox * 0.75, 0.5 + prox * 2.5, c);
+      ctx.shadowBlur = 0;
+    }
+  });
+
+  // ⑧  Dots
+  pts.forEach((p, i) => {
+    const tip = TIPS.includes(i);
+    dot(p.x, p.y, tip ? 2.4 : 1.1, tip ? 0.90 : 0.40, c, tip);
+  });
+}
+
+// ── BRIDGE ──────────────────────────────────────
+function drawBridge(h1, h2) {
+  const p1 = h1.landmarks.map(sc), p2 = h2.landmarks.map(sc);
+  const blend = {
+    r: (C[0].r+C[1].r)>>1,
+    g: (C[0].g+C[1].g)>>1,
+    b: (C[0].b+C[1].b)>>1
+  };
+  TIPS.forEach(i => ln(p1[i].x, p1[i].y, p2[i].x, p2[i].y, 0.14, 0.5, blend));
+  let x1=0,y1=0,x2=0,y2=0;
+  PALM_IDX.forEach(i => { x1+=p1[i].x; y1+=p1[i].y; x2+=p2[i].x; y2+=p2[i].y; });
+  x1/=PALM_IDX.length; y1/=PALM_IDX.length; x2/=PALM_IDX.length; y2/=PALM_IDX.length;
+  TIPS.forEach(i => {
+    ln(p1[i].x,p1[i].y, x2,y2, 0.06,0.30, C[1]);
+    ln(p2[i].x,p2[i].y, x1,y1, 0.06,0.30, C[0]);
+  });
+  ln(x1,y1,x2,y2, 0.12,0.6, blend);
+}
+
+// ── PARTICLES ───────────────────────────────────
+function spawnParticles(x, y, side, fi) {
+  const s = PSTYLE[fi], c = C[side];
+  for (let i=0; i<s.count; i++) {
+    const a  = Math.random()*Math.PI*2;
+    const sp = s.sMin + Math.random()*(s.sMax-s.sMin);
+    particles.push({
+      x, y,
+      vx: Math.cos(a)*sp, vy: Math.sin(a)*sp,
+      life: 1.0, decay: s.dMin + Math.random()*(s.dMax-s.dMin),
+      size: s.szMin + Math.random()*(s.szMax-s.szMin),
+      r: c.r, g: c.g, b: c.b
+    });
+  }
+}
+function tickParticles() {
+  particles = particles.filter(p => {
+    p.x+=p.vx; p.y+=p.vy; p.vx*=0.965; p.vy*=0.965; p.vy+=0.04;
+    p.life -= p.decay; return p.life > 0;
+  });
+}
+function drawParticles() {
+  particles.forEach(p => {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size*p.life, 0, Math.PI*2);
+    ctx.fillStyle = `rgba(${p.r},${p.g},${p.b},${p.life*0.9})`;
+    ctx.fill();
+  });
+}
+
+// ── AUDIO ENGINE ────────────────────────────────
+class AudioEngine {
+  constructor() {
+    this.ac   = new (window.AudioContext || window.webkitAudioContext)();
+    this.verb = this._mkReverb(4.5);
+    this.verb.connect(this.ac.destination);
+    this._lastSnap = {};
+
+    // Two voices: [0]=LEFT warm bass, [1]=RIGHT crystal
+    this.voices = [
+      this._mkVoice(55,  'sawtooth',  'lowpass',  200, 8),
+      this._mkVoice(220, 'triangle',  'bandpass', 800, 5),
+    ];
+  }
+
+  _mkVoice(baseFreq, wave, fType, fFreq, fQ) {
+    // Panner → reverb + dry
+    const panner = this.ac.createStereoPanner();
+    panner.connect(this.verb);
+    const dry = this.ac.createGain(); dry.gain.value = 0.15;
+    panner.connect(dry); dry.connect(this.ac.destination);
+
+    // Volume gate
+    const vol = this.ac.createGain(); vol.gain.value = 0;
+    vol.connect(panner);
+
+    // Drone filter + oscillators
+    const filt = this.ac.createBiquadFilter();
+    filt.type = fType; filt.frequency.value = fFreq; filt.Q.value = fQ;
+    filt.connect(vol);
+
+    const dg = this.ac.createGain(); dg.gain.value = 0.17;
+    dg.connect(filt);
+
+    const oscs = [1,2,3,4,6].map((r,i) => {
+      const osc = this.ac.createOscillator();
+      const g   = this.ac.createGain();
+      osc.type  = i===0 ? wave : 'sine';
+      osc.frequency.value = baseFreq * r;
+      g.gain.value = 0.28/(i+1);
+      osc.connect(g); g.connect(dg); osc.start();
+      return { osc, g };
+    });
+
+    // Movement noise layer
+    const noiseGain = this.ac.createGain(); noiseGain.gain.value = 0;
+    noiseGain.connect(vol);
+    const noiseFilt = this.ac.createBiquadFilter();
+    noiseFilt.type = 'bandpass'; noiseFilt.frequency.value = 500; noiseFilt.Q.value = 2;
+    noiseFilt.connect(noiseGain);
+    // Looping noise buffer (2 sec)
+    const ns = this.ac.createBufferSource();
+    ns.buffer = this._mkNoiseBuf(2.0); ns.loop = true;
+    ns.connect(noiseFilt); ns.start();
+
+    return { vol, filt, oscs, panner, noiseGain, noiseFilt };
+  }
+
+  _mkNoiseBuf(secs) {
+    const sr=this.ac.sampleRate, n=Math.floor(sr*secs);
+    const b=this.ac.createBuffer(1,n,sr), d=b.getChannelData(0);
+    for (let i=0;i<n;i++) d[i]=Math.random()*2-1;
+    return b;
+  }
+
+  _mkReverb(secs) {
+    const cv=this.ac.createConvolver(), sr=this.ac.sampleRate, n=sr*secs;
+    const b=this.ac.createBuffer(2,n,sr);
+    for (let ch=0;ch<2;ch++) {
+      const d=b.getChannelData(ch);
+      for (let i=0;i<n;i++) d[i]=(Math.random()*2-1)*Math.pow(1-i/n,1.7);
+    }
+    cv.buffer=b; return cv;
+  }
+
+  update(hands) {
+    const t = this.ac.currentTime;
+    const active = [false, false];
+
+    hands.forEach(({ landmarks: lm, side, velocity }) => {
+      active[side] = true;
+      const v = this.voices[side];
+      v.vol.gain.setTargetAtTime(0.52, t, 0.25);
+
+      const h = 1 - lm[0].y; // hand height 0-1
+
+      // Drone filter
+      if (side === 0) v.filt.frequency.setTargetAtTime(80 + h*1800, t, 0.08);
+      else            v.filt.frequency.setTargetAtTime(280 + h*2600, t, 0.08);
+
+      // Detune from thumb–middle dist
+      const dd = Math.hypot(lm[4].x-lm[12].x, lm[4].y-lm[12].y);
+      v.oscs[0].osc.detune.setTargetAtTime((dd-0.12)*620, t, 0.1);
+
+      // Filter Q from hand X
+      v.filt.Q.setTargetAtTime(2+(1-lm[0].x)*12, t, 0.12);
+
+      // Stereo pan from X position
+      const pan = (1-lm[0].x)*2-1;
+      v.panner.pan.setTargetAtTime(pan*0.6, t, 0.12);
+
+      // ── MOVEMENT NOISE ──────────────────────────
+      const vel = Math.min((velocity||0)/0.07, 1.0); // 0-1
+      v.noiseGain.gain.setTargetAtTime(vel*0.16, t, 0.04);
+
+      // Noise filter sweeps with hand height + direction
+      const nf = side===0 ? 180+h*900 : 450+h*2200;
+      v.noiseFilt.frequency.setTargetAtTime(nf, t, 0.08);
+      // Sharper Q when moving fast
+      v.noiseFilt.Q.setTargetAtTime(1+vel*4, t, 0.1);
+    });
+
+    this.voices.forEach((v, i) => {
+      if (!active[i]) {
+        v.vol.gain.setTargetAtTime(0, t, 0.9);
+        v.noiseGain.gain.setTargetAtTime(0, t, 0.15);
+      }
+    });
+  }
+
+  // side: 0/1   fi: 0=index 1=middle 2=ring 3=pinky
+  snap(side, fi) {
+    const key = `${side}-${fi}`;
+    const t   = this.ac.currentTime;
+    if (t - (this._lastSnap[key]||0) < 0.20) return;
+    this._lastSnap[key] = t;
+
+    // [baseFreq, freqRange, wave, amp, decay, pitchDrop, noiseHpf, noiseDur]
+    const CFG = {
+      '0-0': [950,  650, 'triangle', 0.60, 0.75, 0.50, 900,  0.05],  // L + 검지: metallic tap
+      '0-1': [65,   100, 'triangle', 0.70, 3.50, 0.35, 700,  0.06],  // L + 중지: deep gong
+      '0-2': [275,  185, 'sine',     0.62, 2.80, 0.45, 600,  0.07],  // L + 약지: warm bell
+      '0-3': [null, 0,   null,       0.55, 0.70, 0,    250,  0.55],  // L + 새끼: bass air
+      '1-0': [1550, 950, 'sine',     0.55, 1.00, 0.50, 4500, 0.05],  // R + 검지: glass tap
+      '1-1': [720,  1100,'sine',     0.55, 1.80, 0.30, 4500, 0.06],  // R + 중지: crystal ping
+      '1-2': [460,  360, 'triangle', 0.55, 2.20, 0.45, 3000, 0.07],  // R + 약지: ethereal bell
+      '1-3': [null, 0,   null,       0.45, 0.55, 0,    3800, 0.50],  // R + 새끼: airy shimmer
+    };
+
+    const s = CFG[key];
+    if (!s) return;
+    if (s[0] !== null) {
+      this._tone(s[0] + Math.random()*s[1], s[2], s[3], s[4], s[5]);
+    } else {
+      // noise only (pinky)
+      this._noise(s[6], s[3]*1.1, s[7]);
+    }
+    // Transient click for all
+    this._noise(s[6], s[3]*0.6, 0.055);
+  }
+
+  _tone(freq, type, amp, decay, drop) {
+    const t=this.ac.currentTime;
+    const osc=this.ac.createOscillator(), env=this.ac.createGain();
+    osc.type=type;
+    osc.frequency.setValueAtTime(freq, t);
+    osc.frequency.exponentialRampToValueAtTime(freq*drop, t+decay);
+    env.gain.setValueAtTime(amp, t);
+    env.gain.exponentialRampToValueAtTime(0.0001, t+decay+0.4);
+    osc.connect(env); env.connect(this.verb);
+    osc.start(t); osc.stop(t+decay+0.5);
+  }
+
+  _noise(hpf, amp, dur) {
+    const t=this.ac.currentTime, sr=this.ac.sampleRate;
+    const nb=this.ac.createBuffer(1,Math.floor(sr*dur),sr);
+    const nd=nb.getChannelData(0);
+    for (let i=0;i<nd.length;i++) nd[i]=(Math.random()*2-1)*0.3;
+    const src=this.ac.createBufferSource(), hp=this.ac.createBiquadFilter(), env=this.ac.createGain();
+    hp.type='highpass'; hp.frequency.value=hpf;
+    env.gain.setValueAtTime(amp,t); env.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+    src.buffer=nb; src.connect(hp); hp.connect(env); env.connect(this.verb); src.start(t);
+  }
+}
+
+// ── GESTURE DETECTION ───────────────────────────
+function detectPinches(lm) {
+  return FTIPS.map(tipIdx => Math.hypot(lm[4].x-lm[tipIdx].x, lm[4].y-lm[tipIdx].y) < PINCH_R);
+}
+
+// ── MEDIAPIPE RESULT ────────────────────────────
+function onResults(results) {
+  handsData = [];
+
+  if (!results.multiHandLandmarks?.length) {
+    hudLeft.textContent  = 'L : —';
+    hudRight.textContent = 'R : —';
+    return;
+  }
+
+  results.multiHandLandmarks.forEach((lm, i) => {
+    // Screen-space side
+    const side = (1 - lm[0].x) < 0.5 ? 0 : 1;
+
+    // Velocity from prev wrist position
+    let velocity = 0;
+    if (prevWrist[side]) {
+      velocity = Math.hypot(lm[0].x - prevWrist[side].x, lm[0].y - prevWrist[side].y);
+    }
+    prevWrist[side] = { x: lm[0].x, y: lm[0].y };
+
+    handsData.push({ landmarks: lm, side, velocity });
+
+    // Per-finger pinch check
+    detectPinches(lm).forEach((pinching, fi) => {
+      const key = `${side}-${fi}`;
+      if (pinching && !pinchState[key]) {
+        // Trigger
+        const mx = (1-(lm[4].x+lm[FTIPS[fi]].x)*0.5)*W;
+        const my = (lm[4].y+lm[FTIPS[fi]].y)*0.5*H;
+        spawnParticles(mx, my, side, fi);
+        audioEng?.snap(side, fi);
+      }
+      pinchState[key] = pinching;
+    });
+  });
+
+  // HUD
+  const hasL = handsData.some(h => h.side === 0);
+  const hasR = handsData.some(h => h.side === 1);
+  hudLeft.textContent  = hasL ? 'L : bass  ●' : 'L : —';
+  hudRight.textContent = hasR ? 'R : crystal  ●' : 'R : —';
+}
+
+// ── RENDER ──────────────────────────────────────
+function render() {
+  frameCount++;
+
+  ctx.fillStyle = 'rgba(0,0,0,0.10)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.lineCap = ctx.lineJoin = 'round';
+
+  if (!handsData.length) {
+    const t=Date.now()*.001, al=0.03+Math.sin(t*.4)*.01;
+    ctx.beginPath();
+    ctx.arc(W*.5, H*.5, 20+Math.sin(t*.6)*6, 0, Math.PI*2);
+    ctx.strokeStyle=`rgba(255,255,255,${al})`; ctx.lineWidth=0.5; ctx.stroke();
+  }
+
+  if (handsData.length === 2) drawBridge(handsData[0], handsData[1]);
+  handsData.forEach(h => drawHand(h.landmarks, h.side));
+
+  tickParticles(); drawParticles();
+  audioEng?.update(handsData);
+  requestAnimationFrame(render);
+}
+
+// ── MEDIAPIPE SETUP ─────────────────────────────
+async function setupMediaPipe() {
+  const hands = new Hands({
+    locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+  });
+  hands.setOptions({ maxNumHands:2, modelComplexity:1,
+    minDetectionConfidence:0.70, minTrackingConfidence:0.50 });
+  hands.onResults(onResults);
+  const tick = async () => {
+    if (video.readyState === 4) { try { await hands.send({image:video}); } catch(_){} }
+    setTimeout(tick, 34);
+  };
+  setTimeout(tick, 600);
+}
+
+// ── START ───────────────────────────────────────
+async function startApp() {
+  const ss = document.getElementById('startScreen');
+  ss.style.opacity = '0'; setTimeout(() => ss.style.display='none', 900);
+
+  audioEng = new AudioEngine();
+
+  hudLeft.textContent = 'camera…';
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width:{ideal:1280}, height:{ideal:720}, facingMode:'user' },
+      audio: false
+    });
+    video.srcObject = stream; await video.play();
+  } catch(e) { hudLeft.textContent='cam error: '+e.message; return; }
+
+  hudLeft.textContent = 'loading…';
+  await setupMediaPipe();
+  hudLeft.textContent = 'L : —';
+  render();
+}
+</script>
+</body>
+</html>
